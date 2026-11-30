@@ -1,4 +1,6 @@
 specVersion: 0.0.5
+features:
+  - grafting
 schema:
   file: ./schema.graphql
 dataSources:
