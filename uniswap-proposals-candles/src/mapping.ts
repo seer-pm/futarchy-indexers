@@ -1,5 +1,6 @@
 import { BigInt, Address, BigDecimal, log } from "@graphprotocol/graph-ts"
 import { NewProposal } from "../generated/FutarchyFactory/FutarchyFactory"
+import { NewProposal as NewCategoricalProposal } from "../generated/FutarchyCategoricalFactory/FutarchyCategoricalFactory"
 import { PoolCreated } from "../generated/UniswapV3Factory/UniswapV3Factory"
 import {
     Swap as SwapEvent,
@@ -18,6 +19,9 @@ export const ROLE_NO_COMPANY = "NO_COMPANY"
 export const ROLE_YES_CURRENCY = "YES_CURRENCY"
 export const ROLE_NO_CURRENCY = "NO_CURRENCY"
 export const ROLE_COLLATERAL = "COLLATERAL"
+// Outcome tokens of a categorical proposal, one pair per answer (outcomeIndex)
+export const ROLE_ANSWER_COMPANY = "ANSWER_COMPANY"
+export const ROLE_ANSWER_CURRENCY = "ANSWER_CURRENCY"
 
 // Pool Types
 export const TYPE_EXPECTED_VALUE = "EXPECTED_VALUE"
@@ -30,9 +34,74 @@ export function handleNewProposal(event: NewProposal): void {
     let proposalAddress = event.params.proposal
     let proposal = FutarchyProposal.bind(proposalAddress)
 
-    // 1. Register Collaterals
-    // Collateral 1 is usually Company Token - we might treat it generic or specific if needed. 
-    // For now, let's just log it but the pools usually pair against Collat 2.
+    // Register Outcome Tokens
+    let roles = [ROLE_YES_COMPANY, ROLE_NO_COMPANY, ROLE_YES_CURRENCY, ROLE_NO_CURRENCY]
+    let outcomeTokenIds: string[] = []
+
+    for (let i = 0; i < 4; i++) {
+        let res = proposal.try_wrappedOutcome(BigInt.fromI32(i))
+        if (!res.reverted) {
+            // Get the address (this is the token itself)
+            let tokenAddress = res.value.getWrapped1155()
+            saveToken(tokenAddress, roles[i], proposalAddress)
+            outcomeTokenIds.push(tokenAddress.toHexString())
+        }
+    }
+
+    saveProposal(proposal, proposalAddress, outcomeTokenIds, null)
+}
+
+// A FutarchyCategoricalFactory proposal: N answers plus INVALID.
+// wrappedOutcome(i) is answer i of the company token and wrappedOutcome(N + i)
+// answer i of the currency token. 2N and 2N + 1 are INVALID, which has no
+// pools, so they are not whitelisted.
+export function handleNewCategoricalProposal(event: NewCategoricalProposal): void {
+    let proposalAddress = event.params.proposal
+    let proposal = FutarchyProposal.bind(proposalAddress)
+
+    let numOutcomes = proposal.try_numOutcomes()
+    if (numOutcomes.reverted) {
+        log.warning("Categorical proposal {} has no numOutcomes()", [proposalAddress.toHexString()])
+        return
+    }
+    let n = numOutcomes.value.toI32()
+
+    let outcomes: string[] = []
+    let companyTokenIds: string[] = []
+    let currencyTokenIds: string[] = []
+    for (let i = 0; i < n; i++) {
+        let label = proposal.try_outcomes(BigInt.fromI32(i))
+        outcomes.push(label.reverted ? "" : label.value)
+
+        let company = proposal.try_wrappedOutcome(BigInt.fromI32(i))
+        if (!company.reverted) {
+            saveToken(company.value.getWrapped1155(), ROLE_ANSWER_COMPANY, proposalAddress, i)
+            companyTokenIds.push(company.value.getWrapped1155().toHexString())
+        }
+        let currency = proposal.try_wrappedOutcome(BigInt.fromI32(n + i))
+        if (!currency.reverted) {
+            saveToken(currency.value.getWrapped1155(), ROLE_ANSWER_CURRENCY, proposalAddress, i)
+            currencyTokenIds.push(currency.value.getWrapped1155().toHexString())
+        }
+    }
+
+    saveProposal(proposal, proposalAddress, companyTokenIds.concat(currencyTokenIds), outcomes)
+
+    // A proposal that follows up an answer of another one. Its prediction
+    // pools pair its answers' currency tokens with that answer's currency
+    // token (see followsUp).
+    let parentMarket = event.params.parentMarket
+    if (parentMarket != Address.zero()) {
+        let p = Proposal.load(proposalAddress.toHexString())!
+        p.parentMarket = parentMarket.toHexString()
+        let parentOutcome = proposal.try_parentOutcome()
+        if (!parentOutcome.reverted) p.parentOutcome = parentOutcome.value.toI32()
+        p.save()
+    }
+}
+
+// Registers the collaterals and saves the Proposal entity.
+function saveProposal(proposal: FutarchyProposal, proposalAddress: Address, outcomeTokenIds: string[], outcomes: string[] | null): void {
     // Collateral 1 is Company Token
     let collateral1 = proposal.try_collateralToken1()
     let companyTokenHex: string | null = null
@@ -49,21 +118,6 @@ export function handleNewProposal(event: NewProposal): void {
         currencyTokenHex = collateral2.value.toHexString()
     }
 
-    // 2. Register Outcome Tokens
-    let roles = [ROLE_YES_COMPANY, ROLE_NO_COMPANY, ROLE_YES_CURRENCY, ROLE_NO_CURRENCY]
-    let outcomeTokenIds: string[] = []
-
-    for (let i = 0; i < 4; i++) {
-        let res = proposal.try_wrappedOutcome(BigInt.fromI32(i))
-        if (!res.reverted) {
-            // Get the address (this is the token itself)
-            let tokenAddress = res.value.getWrapped1155()
-            saveToken(tokenAddress, roles[i], proposalAddress)
-            outcomeTokenIds.push(tokenAddress.toHexString())
-        }
-    }
-
-    // 3. Create Proposal Entity
     let p = new Proposal(proposalAddress.toHexString())
 
     let mName = proposal.try_marketName()
@@ -79,19 +133,51 @@ export function handleNewProposal(event: NewProposal): void {
 
     // Save Outcomes Array (Many-to-Many support)
     p.outcomeTokens = outcomeTokenIds
+    if (outcomes) p.outcomes = outcomes
 
     p.save()
 }
 
+function isCompanyOutcome(role: string): boolean {
+    return role == ROLE_YES_COMPANY || role == ROLE_NO_COMPANY || role == ROLE_ANSWER_COMPANY
+}
 
+function isCurrencyOutcome(role: string): boolean {
+    return role == ROLE_YES_CURRENCY || role == ROLE_NO_CURRENCY || role == ROLE_ANSWER_CURRENCY
+}
 
-function saveToken(address: Address, role: string, proposal: Address | null): void {
+function isAnswer(token: WhitelistedToken): boolean {
+    return token.role == ROLE_ANSWER_COMPANY || token.role == ROLE_ANSWER_CURRENCY
+}
+
+// Whether two outcome tokens can make a conditional pool: YES/NO tokens pair
+// as before, and an answer's tokens only with the same answer of the same
+// proposal.
+function sameOutcome(a: WhitelistedToken, b: WhitelistedToken): boolean {
+    if (!isAnswer(a) && !isAnswer(b)) return true
+    return isAnswer(a) && isAnswer(b) && a.proposal == b.proposal && a.outcomeIndex == b.outcomeIndex
+}
+
+// Whether `child` is an answer's currency token of a proposal that follows up
+// the answer `parent` is the currency token of: their pool prices the child
+// answer's chance given the parent answer, like a prediction pool.
+function followsUp(child: WhitelistedToken, parent: WhitelistedToken): boolean {
+    if (child.role != ROLE_ANSWER_CURRENCY || parent.role != ROLE_ANSWER_CURRENCY) return false
+    if (!child.proposal || !parent.proposal) return false
+    let proposal = Proposal.load(child.proposal!)
+    if (!proposal || !proposal.parentMarket) return false
+    return proposal.parentMarket! == parent.proposal! && proposal.parentOutcome == parent.outcomeIndex
+}
+
+// outcomeIndex is the answer of a categorical proposal's outcome token, -1 otherwise.
+function saveToken(address: Address, role: string, proposal: Address | null, outcomeIndex: i32 = -1): void {
     let id = address.toHexString()
     let token = WhitelistedToken.load(id)
     if (!token) {
         token = new WhitelistedToken(id)
         token.role = role
         if (proposal) token.proposal = proposal.toHexString()
+        if (outcomeIndex >= 0) token.outcomeIndex = outcomeIndex
 
         // Attempt to fetch symbol, but don't break if fail
         // Using ERC20 binding from generic ABI if present or generic ERC20 interaction
@@ -112,12 +198,13 @@ function saveToken(address: Address, role: string, proposal: Address | null): vo
 
         token.save()
         log.info("Whitelisted Token: {} ({}) with Role: {}", [id, token.symbol!, role])
-    } else if (token.role != role && (role == ROLE_YES_COMPANY || role == ROLE_NO_COMPANY || role == ROLE_YES_CURRENCY || role == ROLE_NO_CURRENCY)) {
+    } else if (token.role != role && (isCompanyOutcome(role) || isCurrencyOutcome(role))) {
         // Upgrade role if needed (prefer specific OUTCOME over generic if conflict occurs)
         token.role = role
         // Also update proposal if missing? Maybe better not to overwrite if it exists (collision?)
         // Assuming Outcomes are unique, Collaterals are shared.
         if (proposal) token.proposal = proposal.toHexString()
+        if (outcomeIndex >= 0) token.outcomeIndex = outcomeIndex
         token.save()
     }
 }
@@ -157,6 +244,9 @@ export function handlePoolCreated(event: PoolCreated): void {
     // 2. If one is OUTCOME_2/3 (Yes/No Currency) and other is OUTCOME_0/1 (Yes/No Company), then Currency is Quote.
     // 3. Otherwise Default (keep as is) unless flagged inverted.
 
+    // The follow-up answer's token of a RULE 1b pool, null otherwise.
+    let followUp: WhitelistedToken | null = null
+
     if (token0 && token1) {
         let r0 = token0.role
         let r1 = token1.role
@@ -172,9 +262,9 @@ export function handlePoolCreated(event: PoolCreated): void {
             pool.isInverted = true // Base/Quote -> Quote is T0 -> Inverted
 
             // Classification
-            if (r1 == ROLE_YES_COMPANY || r1 == ROLE_NO_COMPANY) {
+            if (isCompanyOutcome(r1)) {
                 pool.type = TYPE_EXPECTED_VALUE
-            } else if (r1 == ROLE_YES_CURRENCY || r1 == ROLE_NO_CURRENCY) {
+            } else if (isCurrencyOutcome(r1)) {
                 pool.type = TYPE_PREDICTION
             }
             pool.name = s1 + " / " + s0
@@ -182,23 +272,39 @@ export function handlePoolCreated(event: PoolCreated): void {
             pool.isInverted = false // Quote is T1 -> Normal
 
             // Classification
-            if (r0 == ROLE_YES_COMPANY || r0 == ROLE_NO_COMPANY) {
+            if (isCompanyOutcome(r0)) {
                 pool.type = TYPE_EXPECTED_VALUE
-            } else if (r0 == ROLE_YES_CURRENCY || r0 == ROLE_NO_CURRENCY) {
+            } else if (isCurrencyOutcome(r0)) {
                 pool.type = TYPE_PREDICTION
             }
             pool.name = s0 + " / " + s1
         }
 
+        // RULE 1b: a follow-up answer's currency token against the currency
+        // token of the answer it follows up is a prediction pool, quoted in
+        // the parent answer's token. It belongs to the follow-up proposal.
+        else if (followsUp(token0, token1)) {
+            pool.isInverted = false
+            pool.type = TYPE_PREDICTION
+            pool.name = s0 + " / " + s1
+            followUp = token0
+        }
+        else if (followsUp(token1, token0)) {
+            pool.isInverted = true
+            pool.type = TYPE_PREDICTION
+            pool.name = s1 + " / " + s0
+            followUp = token1
+        }
+
         // RULE 2: Conditional Pools (Company vs Currency Outcome)
         // We want Price of Company (Base) in terms of Currency (Quote)
-        else if ((r0 == ROLE_YES_CURRENCY || r0 == ROLE_NO_CURRENCY) && (r1 == ROLE_YES_COMPANY || r1 == ROLE_NO_COMPANY)) {
+        else if (isCurrencyOutcome(r0) && isCompanyOutcome(r1) && sameOutcome(token0, token1)) {
             // T0 is Currency Outcome (Quote), T1 is Company Outcome (Base) -> Inverted
             pool.isInverted = true
             pool.type = TYPE_CONDITIONAL
             pool.name = s1 + " / " + s0
         }
-        else if ((r1 == ROLE_YES_CURRENCY || r1 == ROLE_NO_CURRENCY) && (r0 == ROLE_YES_COMPANY || r0 == ROLE_NO_COMPANY)) {
+        else if (isCurrencyOutcome(r1) && isCompanyOutcome(r0) && sameOutcome(token0, token1)) {
             // T1 is Currency Outcome (Quote), T0 is Base -> Normal
             pool.isInverted = false
             pool.type = TYPE_CONDITIONAL
@@ -219,7 +325,9 @@ export function handlePoolCreated(event: PoolCreated): void {
     }
 
     // LINK POOL TO PROPOSAL
-    if (token0 && token0.proposal) {
+    if (followUp) {
+        pool.proposal = followUp.proposal!
+    } else if (token0 && token0.proposal) {
         pool.proposal = token0.proposal!
     } else if (token1 && token1.proposal) {
         pool.proposal = token1.proposal!
@@ -234,6 +342,17 @@ export function handlePoolCreated(event: PoolCreated): void {
             pool.outcomeSide = "YES"
         } else if (r0 == ROLE_NO_COMPANY || r0 == ROLE_NO_CURRENCY || r1 == ROLE_NO_COMPANY || r1 == ROLE_NO_CURRENCY) {
             pool.outcomeSide = "NO"
+        }
+
+        // Categorical: the answer the pool trades (outcomeSide stays null)
+        if (followUp) {
+            pool.outcomeIndex = followUp.outcomeIndex
+        } else if (pool.type != TYPE_UNKNOWN) {
+            if (isAnswer(token0)) {
+                pool.outcomeIndex = token0.outcomeIndex
+            } else if (isAnswer(token1)) {
+                pool.outcomeIndex = token1.outcomeIndex
+            }
         }
     }
     pool.save()
